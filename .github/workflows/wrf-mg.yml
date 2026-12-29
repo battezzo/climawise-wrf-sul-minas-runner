@@ -1,0 +1,243 @@
+name: WRF Sul de Minas 3 km cifrado
+run-name: Sul de Minas ${{ inputs.icon_cycle }} · cifrado
+on:
+  workflow_dispatch:
+    inputs:
+      icon_cycle:
+        description: 'Rodada ICON UTC AAAAMMDD00'
+        type: string
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: wrf-mg-free-${{ inputs.icon_cycle }}
+  cancel-in-progress: false
+jobs:
+  forecast:
+    if: github.repository == 'battezzo/climawise-wrf-sul-minas-runner' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.event.repository.private == false && github.actor == 'battezzo'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      ICON_CYCLE: ${{ inputs.icon_cycle }}
+      CW_DOMAIN: sp-sul-mg-3km
+      CW_ICON_START_LEAD: '9'
+      CW_FORECAST_HOURS: '12'
+      CW_SINGLE_FRAME: '0'
+      CW_MPI_RANKS: '2'
+      WRF_BUILD_JOBS: '4'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: battezzo/climawise-wrf-pilot
+          ref: cb62e9bdfea3142cd7fbf5ad9dfc9f5ef5552221
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: battezzo/climawise-wrf-sul-minas-runner
+          ref: ${{ github.sha }}
+          path: runner-control
+          persist-credentials: false
+      - name: Verificar destino criptográfico e catálogo sem imprimir valores
+        shell: bash
+        env:
+          CW_MG_SEATS_JSON: ${{ secrets.CW_MG_SEATS_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(openssl x509 -in runner-control/receiver.pem -noout -fingerprint -sha256 | cut -d= -f2)" = '5D:5A:64:FC:46:97:BC:C7:00:06:DC:11:8E:28:03:08:8C:76:EF:CE:26:A1:6B:A9:75:F8:CA:AE:3D:C9:63:08'
+          openssl x509 -in runner-control/receiver.pem -noout -checkend 86400
+          python3 - <<'PY'
+          import os, json, pathlib, hashlib
+          m=json.loads(os.environ['CW_MG_SEATS_JSON'])
+          canonical=json.dumps(m,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()
+          assert hashlib.sha256(canonical).hexdigest()=='d73c6b7328002be162bc2db762201e8776f9808815da70896e51cf2d27a3091e','catalogue integrity mismatch'
+          q=m['municipalities']; assert len(q)==30 and len({x['id'] for x in q})==30
+          assert sum(x['uf']=='MG' and x['id'].startswith('31') for x in q)==15
+          assert sum(x['uf']=='SP' and x['id'].startswith('35') for x in q)==15
+          p=pathlib.Path(os.environ['RUNNER_TEMP'])/'cw-regional-seats.json'
+          p.write_bytes(canonical); p.chmod(0o600)
+          print('Catalogue verified: 30 regional seats')
+          PY
+      - name: Configurar grade Sul de Minas e conferir ciclo real ICON
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$ICON_CYCLE" =~ ^[0-9]{8}00$ && "$ICON_CYCLE" == "$(date -u +%Y%m%d)00" ]]
+          printf -v cycle_date '%s-%s-%s' "${ICON_CYCLE:0:4}" "${ICON_CYCLE:4:2}" "${ICON_CYCLE:6:2}"
+          nproc; free -m; df -h "$RUNNER_TEMP"
+          echo "CW_INSTALL_ROOT=$RUNNER_TEMP/climawise-wrf" >> "$GITHUB_ENV"
+          echo "CW_PUBLISH_ROOT=$RUNNER_TEMP/climawise-results" >> "$GITHUB_ENV"
+          echo "CW_THOMPSON_CACHE=$RUNNER_TEMP/climawise-wrf/thompson-cache" >> "$GITHUB_ENV"
+          python3 - <<'PY'
+          from pathlib import Path
+          def edit(file, old, new):
+              p=Path('SCRIPTS')/file
+              s=p.read_text(encoding='utf-8')
+              assert s.count(old)==1, (file, old)
+              p.write_text(s.replace(old,new),encoding='utf-8')
+          edit('wrf_domains.py',
+               "'sp-sul-mg-3km': Domain(\n        3000, 151, 121, -22.10, -46.50, (-21.0, -24.0),\n        (-52, -41, -27, -17), (-53, -40, -28, -16), 'SP_SUL_MG_3KM',",
+               "'sp-sul-mg-3km': Domain(\n        3000, 173, 137, -21.95, -46.10, (-21.0, -24.0),\n        (-52, -40, -27, -17), (-53, -39, -28, -16), 'SUL_MINAS_DIVISAS_3KM',")
+          edit('configure_domain.py','restart_interval = 360,','restart_interval = 1440,')
+          edit('run_wrf.sh','do cp "$file" "$CW_RESULTS/OUTPUT/', 'do mv -T -- "$file" "$CW_RESULTS/OUTPUT/')
+          edit('plot_reflectivity.py',"ZONES={41:'PR',42:'SC',43:'RS',50:'MS',35:'SP'}","ZONES={31:'MG',35:'SP',33:'RJ'}")
+          edit('plot_reflectivity.py',"'Varginha':(-45.43,-21.55)}",
+               "'Varginha':(-45.43,-21.55), 'Lavras':(-44.999,-21.248),\n                  'Alfenas':(-45.947,-21.429), \n                  'São Lourenço':(-45.055,-22.116), 'Itajubá':(-45.453,-22.425),\n                  'Resende':(-44.446,-22.469), 'Volta Redonda':(-44.104,-22.521),\n                  'São João del Rei':(-44.261,-21.136)}")
+          PY
+          python3 -B SCRIPTS/configure_domain.py --domain "$CW_DOMAIN" --output "$RUNNER_TEMP/domain-preflight" --start "${cycle_date}_09:00:00" --end "${cycle_date}_21:00:00" --mpi-ranks 2
+          grep -q 'e_we = 173' "$RUNNER_TEMP/domain-preflight/namelist.wps"
+          grep -q 'e_sn = 137' "$RUNNER_TEMP/domain-preflight/namelist.wps"
+          grep -q 'history_interval = 60' "$RUNNER_TEMP/domain-preflight/namelist.input"
+          bash SCRIPTS/run_daily.sh "$ICON_CYCLE" --dry-run
+          timeout 180 python3 -B SCRIPTS/download_icon.py --run "$ICON_CYCLE" --leads 9 12 15 18 21 --inventory > "$RUNNER_TEMP/icon-inventory.txt"
+          test -s "$RUNNER_TEMP/icon-inventory.txt"
+      - name: Conferir limites municipais IBGE de Minas Gerais e Rio de Janeiro
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import urllib.request,json,hashlib
+          for code,count in [(31,853),(33,92)]:
+              u=f'https://servicodados.ibge.gov.br/api/v3/malhas/estados/{code}?formato=application/vnd.geo%2Bjson&qualidade=intermediaria&intrarregiao=municipio'
+              with urllib.request.urlopen(u,timeout=45) as f: b=f.read()
+              d=json.loads(b)
+              assert d['type']=='FeatureCollection' and len(d['features'])==count
+              ids=[str(x['properties']['codarea']) for x in d['features']]
+              assert len(set(ids))==count and all(len(x)==7 and x.startswith(str(code)) for x in ids)
+              assert all(x.get('geometry') and x['geometry']['type'] in ('Polygon','MultiPolygon') for x in d['features'])
+              Path(f'CONFIG/municipios-{code}.geojson').write_bytes(b)
+              print(code,count,hashlib.sha256(b).hexdigest())
+          PY
+      - name: Instalar dependências do motor validado
+        run: |
+          set -euo pipefail
+          sudo sed -i -E 's#https?://security\.ubuntu\.com/ubuntu/?#https://archive.ubuntu.com/ubuntu/#g' /etc/apt/sources.list.d/ubuntu.sources
+          sudo bash SCRIPTS/install_dependencies.sh
+          /usr/bin/python3 -c 'import cartopy, eccodes, netCDF4, scipy, shapely, PIL'
+          echo "/usr/bin" >> "$GITHUB_PATH"
+      - name: Executar WRF 3 km Sul de Minas
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash SCRIPTS/fetch_build_inputs.sh
+          bash SCRIPTS/measure_pilot.sh "$ICON_CYCLE"
+      - name: Validar as treze cartas, grade e horários reais
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          /usr/bin/python3 - "$CW_PUBLISH_ROOT/$CW_DOMAIN/12h/$ICON_CYCLE" "$RUNNER_TEMP/cartas.zip" <<'PY'
+          import json, sys, zipfile, hashlib, math, os
+          from datetime import datetime, timedelta, timezone
+          from pathlib import Path
+          from PIL import Image
+          from netCDF4 import Dataset
+          root,out=map(Path,sys.argv[1:])
+          manifest=root/'manifest.json'; m=json.loads(manifest.read_text())
+          assert root.name==os.environ['ICON_CYCLE']
+          cycle=datetime.strptime(os.environ['ICON_CYCLE'],'%Y%m%d%H').replace(tzinfo=timezone.utc); start=cycle+timedelta(hours=9)
+          assert m['domain']=='sp-sul-mg-3km' and m['gridMeters']==3000 and len(m['frames'])==13
+          for field,t in [('iconRunUtc',cycle),('wrfStartUtc',start),('wrfEndUtc',start+timedelta(hours=12))]: assert datetime.fromisoformat(m[field])==t,field
+          assert len(list((root/'OUTPUT').glob('wrfout_d01_*.nc')))==13
+          assert len(list((root/'IMAGENS').glob('*.png')))==13
+          hashes=set()
+          with zipfile.ZipFile(out,'w',compression=zipfile.ZIP_DEFLATED) as z:
+              z.write(manifest,'manifest.json')
+              for i,f in enumerate(m['frames']):
+                  t=start+timedelta(hours=i); n=f'IMAGENS/ClimaWise_WRF_3000m_{t:%Y%m%d_%H%M}UTC.png'
+                  assert f['image']==n and datetime.fromisoformat(f['validUtc'])==t and math.isfinite(f['maxDbz'])
+                  nc_file=root/'OUTPUT'/f'wrfout_d01_{t:%Y-%m-%d_%H-%M-%S}.nc'
+                  with Dataset(nc_file) as nc:
+                      assert len(nc.dimensions['west_east'])==172 and len(nc.dimensions['south_north'])==136
+                      assert float(nc.DX)==3000 and float(nc.DY)==3000
+                      assert nc.variables['Times'][0].tobytes().decode()==t.strftime('%Y-%m-%d_%H:%M:%S')
+                      assert nc.variables['XLAT'][0].min()<-23.5 and nc.variables['XLAT'][0].max()>-20.3
+                      assert nc.variables['XLONG'][0].min()<-48.3 and nc.variables['XLONG'][0].max()>-43.8
+                  with Image.open(root/n) as img:
+                      assert img.format=='PNG' and img.size==(1600,1476); img.load()
+                  h=hashlib.sha256((root/n).read_bytes()).hexdigest()
+                  assert h not in hashes; hashes.add(h)
+                  z.write(root/n,n)
+          with zipfile.ZipFile(out) as z: assert len(z.namelist())==14 and z.testzip() is None
+          print('13 cartas reais validadas; ZIP SHA256',hashlib.sha256(out.read_bytes()).hexdigest())
+          PY
+      - name: Cifrar e guardar somente as cartas previstas e métricas
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/cw-encrypted-maps"
+          payload="$(mktemp -d "$RUNNER_TEMP/cw-map-payload.XXXXXXXX")"
+          trap 'rm -rf -- "$payload"' EXIT
+          python3 - "$RUNNER_TEMP/cartas.zip" "$RUNNER_TEMP/wrf-pilot-metrics.txt" "$payload/data.zip" <<'PY'
+          import sys,zipfile
+          from pathlib import Path
+          a,b,out=map(Path,sys.argv[1:]); assert a.is_file() and b.is_file()
+          with zipfile.ZipFile(a) as z: assert z.testzip() is None and len(z.namelist())==14
+          with zipfile.ZipFile(out,'x',compression=zipfile.ZIP_STORED) as z:
+              z.write(a,'cartas.zip'); z.write(b,'wrf-pilot-metrics.txt')
+          with zipfile.ZipFile(out) as z: assert z.namelist()==['cartas.zip','wrf-pilot-metrics.txt'] and z.testzip() is None
+          PY
+          openssl cms -encrypt -binary -aes-256-gcm -in "$payload/data.zip" -outform DER -out "$RUNNER_TEMP/cw-encrypted-maps/WRF-MG-maps-$ICON_CYCLE.cms" -recip runner-control/receiver.pem -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256
+          test -s "$RUNNER_TEMP/cw-encrypted-maps/WRF-MG-maps-$ICON_CYCLE.cms"
+          sha256sum "$RUNNER_TEMP/cw-encrypted-maps/WRF-MG-maps-$ICON_CYCLE.cms"
+      - name: Guardar exclusivamente mapas cifrados
+        uses: actions/upload-artifact@v4
+        with:
+          name: climawise-wrf-mg-maps-encrypted-${{ env.ICON_CYCLE }}
+          path: ${{ runner.temp }}/cw-encrypted-maps/WRF-MG-maps-${{ env.ICON_CYCLE }}.cms
+          if-no-files-found: error
+          retention-days: 3
+      - name: Extrair 390 perfis regionais e cifrar sem novo WRF
+        id: sounding
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export OPENBLAS_NUM_THREADS=1
+          private="$(mktemp -d "$RUNNER_TEMP/cw-mgsp.XXXXXXXX")"
+          trap 'rm -rf -- "$private"' EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('SCRIPTS/export_municipal_soundings.py'); s=p.read_text()
+          changes=[
+              ("len(m['municipalities'])==399 and len({q['id'] for q in m['municipalities']})==399","len(m['municipalities'])==30 and len({q['id'] for q in m['municipalities']})==30"),
+              ("exactly 399 unique seats","exactly 30 unique seats"),
+              (" return m\n"," req(sum(q['uf']=='MG' and q['id'].startswith('31') for q in m['municipalities'])==15 and sum(q['uf']=='SP' and q['id'].startswith('35') for q in m['municipalities'])==15,'requires 15 MG plus 15 SP')\n return m\n"),
+              ("(220,280)","(136,172)"),
+              ("incorrect WRF Paraná mass grid","incorrect regional WRF mass grid"),
+              ("sul-parana-3km","sp-sul-mg-3km"),
+              ("len(covered)==399","len(covered)==30"),
+              ("not all 399 official seats","not all 30 official seats"),
+              ("municipalityCount=399","municipalityCount=30"),
+              ("outside=399-len(covered)","outside=30-len(covered)"),
+              ("name=q['name'],gridLat","name=q['name'],uf=q['uf'],gridLat"),
+          ]
+          for old,new in changes:
+              expected=2 if old=="sul-parana-3km" else 1
+              assert s.count(old)==expected,(old,s.count(old))
+              s=s.replace(old,new)
+          p.write_text(s,encoding='utf-8')
+          compile(s,str(p),'exec')
+          PY
+          python3 -m venv "$private/venv"
+          "$private/venv/bin/pip" install --only-binary=:all: 'numpy==1.26.4' 'scipy==1.13.1' 'netCDF4==1.7.2' 'metpy==1.7.1' 'pint==0.24.4' 'pandas==2.2.3' 'xarray==2024.11.0' 'matplotlib==3.9.4'
+          "$private/venv/bin/pip" check
+          mkdir -p "$RUNNER_TEMP/cw-encrypted-soundings"
+          "$private/venv/bin/python" SCRIPTS/export_municipal_soundings.py --root "$CW_PUBLISH_ROOT/$CW_DOMAIN/12h/$ICON_CYCLE" --cycle "$ICON_CYCLE" --seats "$RUNNER_TEMP/cw-regional-seats.json" --recipient-cert runner-control/receiver.pem --output "$RUNNER_TEMP/cw-encrypted-soundings/WRF-soundings-MGSP-$ICON_CYCLE.cms"
+          test -s "$RUNNER_TEMP/cw-encrypted-soundings/WRF-soundings-MGSP-$ICON_CYCLE.cms"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Guardar exclusivamente perfis cifrados
+        if: steps.sounding.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: climawise-wrf-mgsp-soundings-encrypted-${{ env.ICON_CYCLE }}
+          path: ${{ runner.temp }}/cw-encrypted-soundings/WRF-soundings-MGSP-${{ env.ICON_CYCLE }}.cms
+          if-no-files-found: error
+          retention-days: 3
+      - name: Avisar se extração não estiver completa
+        if: always() && steps.sounding.outcome == 'failure'
+        run: echo "Sondagens incompletas; mapas cifrados preservados."
