@@ -1,6 +1,8 @@
 name: WRF Sul de Minas 3 km cifrado
-run-name: Sul de Minas ${{ inputs.icon_cycle }} · cifrado
+run-name: Sul de Minas ${{ inputs.icon_cycle || '00Z diário' }} · cifrado
 on:
+  schedule:
+    - cron: '40 7 * * *'
   workflow_dispatch:
     inputs:
       icon_cycle:
@@ -9,16 +11,65 @@ on:
         required: true
 permissions:
   contents: read
+  actions: read
 concurrency:
-  group: wrf-mg-free-${{ inputs.icon_cycle }}
+  group: wrf-mg-free-daily
   cancel-in-progress: false
 jobs:
+  gate:
+    if: github.repository == 'battezzo/climawise-wrf-sul-minas-runner' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && github.event.repository.private == false && github.actor == 'battezzo'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      cycle: ${{ steps.check.outputs.cycle }}
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - name: Confirmar data e ausência de rodada diária anterior
+        id: check
+        shell: bash
+        env:
+          REQUESTED_CYCLE: ${{ inputs.icon_cycle }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.parse
+          from datetime import datetime, timedelta, timezone
+          from zoneinfo import ZoneInfo
+          now = datetime.now(timezone.utc)
+          local = now.astimezone(ZoneInfo('America/Sao_Paulo'))
+          cycle = local.strftime('%Y%m%d') + '00'
+          assert cycle == now.strftime('%Y%m%d') + '00', 'BRT/UTC date mismatch; stop'
+          event = os.environ['GITHUB_EVENT_NAME']
+          if event == 'workflow_dispatch':
+              assert os.environ['REQUESTED_CYCLE'] == cycle, 'only current 00Z'
+          else:
+              assert event == 'schedule' and 4 <= local.hour < 13, 'late scheduled event; stop'
+          today = local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+          until = today + timedelta(days=1)
+          current = int(os.environ['GITHUB_RUN_ID'])
+          repo = os.environ['GITHUB_REPOSITORY']
+          assert repo == 'battezzo/climawise-wrf-sul-minas-runner'
+          query = urllib.parse.urlencode({'branch':'main', 'per_page':100, 'created':f'{today:%Y-%m-%dT%H:%M:%SZ}..{until:%Y-%m-%dT%H:%M:%SZ}'})
+          req = urllib.request.Request(f'https://api.github.com/repos/{repo}/actions/workflows/wrf-mg.yml/runs?{query}', headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'})
+          with urllib.request.urlopen(req,timeout=20) as f:
+              payload=json.load(f)
+          assert payload['total_count']<=100, 'ambiguous daily run history'
+          earlier = [r for r in payload['workflow_runs'] if int(r['id']) < current and today <= datetime.fromisoformat(r['created_at'].replace('Z','+00:00')) < until]
+          with open(os.environ['GITHUB_OUTPUT'],'a',encoding='utf-8') as f:
+              f.write(f"cycle={cycle}\nready={'false' if earlier else 'true'}\n")
+          if earlier:
+              print('Daily run already attempted; no duplicate WRF. Inspect original run to recover only failed delivery.')
+          else:
+              print('Daily gate passed',cycle)
+          PY
   forecast:
-    if: github.repository == 'battezzo/climawise-wrf-sul-minas-runner' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.event.repository.private == false && github.actor == 'battezzo'
+    needs: gate
+    if: needs.gate.outputs.ready == 'true' && github.repository == 'battezzo/climawise-wrf-sul-minas-runner' && github.ref == 'refs/heads/main' && github.event.repository.private == false && github.actor == 'battezzo'
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     env:
-      ICON_CYCLE: ${{ inputs.icon_cycle }}
+      ICON_CYCLE: ${{ needs.gate.outputs.cycle }}
       CW_DOMAIN: sp-sul-mg-3km
       CW_ICON_START_LEAD: '9'
       CW_FORECAST_HOURS: '12'
