@@ -65,6 +65,9 @@ jobs:
           PY
   forecast:
     needs: gate
+    outputs:
+      map_artifact_id: ${{ steps.maps_artifact.outputs.artifact-id }}
+      sounding_artifact_id: ${{ steps.soundings_artifact.outputs.artifact-id }}
     if: needs.gate.outputs.ready == 'true' && github.repository == 'battezzo/climawise-wrf-sul-minas-runner' && github.ref == 'refs/heads/main' && github.event.repository.private == false && github.actor == 'battezzo'
     runs-on: ubuntu-24.04
     timeout-minutes: 350
@@ -235,6 +238,7 @@ jobs:
           test -s "$RUNNER_TEMP/cw-encrypted-maps/WRF-MG-maps-$ICON_CYCLE.cms"
           sha256sum "$RUNNER_TEMP/cw-encrypted-maps/WRF-MG-maps-$ICON_CYCLE.cms"
       - name: Guardar exclusivamente mapas cifrados
+        id: maps_artifact
         uses: actions/upload-artifact@v4
         with:
           name: climawise-wrf-mg-maps-encrypted-${{ env.ICON_CYCLE }}
@@ -282,6 +286,7 @@ jobs:
           test -s "$RUNNER_TEMP/cw-encrypted-soundings/WRF-soundings-MGSP-$ICON_CYCLE.cms"
           echo "ready=true" >> "$GITHUB_OUTPUT"
       - name: Guardar exclusivamente perfis cifrados
+        id: soundings_artifact
         if: steps.sounding.outputs.ready == 'true'
         uses: actions/upload-artifact@v4
         with:
@@ -292,3 +297,83 @@ jobs:
       - name: Avisar se extração não estiver completa
         if: always() && steps.sounding.outcome == 'failure'
         run: echo "Sondagens incompletas; mapas cifrados preservados."
+
+  encrypted_delivery:
+    name: Entregar exclusivamente arquivos cifrados ao receptor
+    needs: [gate, forecast]
+    if: needs.gate.outputs.ready == 'true' && needs.forecast.result == 'success' && needs.forecast.outputs.map_artifact_id != '' && github.repository == 'battezzo/climawise-wrf-sul-minas-runner' && github.ref == 'refs/heads/main' && github.event.repository.private == false && github.actor == 'battezzo'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CW_CYCLE: ${{ needs.gate.outputs.cycle }}
+      CW_MAP_ARTIFACT: ${{ needs.forecast.outputs.map_artifact_id }}
+      CW_SOUNDING_ARTIFACT: ${{ needs.forecast.outputs.sounding_artifact_id }}
+    steps:
+      - name: Validar ZIP original de cada artefato cifrado da mesma execução
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/cw-encrypted-release"
+          python3 - "$RUNNER_TEMP/cw-encrypted-release" <<'PY_RELEASE'
+          import hashlib, io, json, os, pathlib, re, stat, sys, urllib.error, urllib.parse, urllib.request, zipfile
+          repo=os.environ['GITHUB_REPOSITORY']; cycle=os.environ['CW_CYCLE']; run=int(os.environ['GITHUB_RUN_ID']); head=os.environ['GITHUB_SHA']; attempt=int(os.environ['GITHUB_RUN_ATTEMPT'])
+          assert repo=='battezzo/climawise-wrf-sul-minas-runner' and os.environ['GITHUB_REF']=='refs/heads/main' and os.environ['GITHUB_WORKFLOW_REF']==repo+'/.github/workflows/wrf-mg.yml@refs/heads/main'
+          assert re.fullmatch(r'[0-9]{8}00',cycle) and re.fullmatch(r'[a-f0-9]{40}',head)
+          out=pathlib.Path(sys.argv[1]); api='https://api.github.com/repos/'+repo
+          headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'}
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def api_json(path):
+              with opener.open(urllib.request.Request(api+path,headers=headers),timeout=20) as f: return json.load(f)
+          runmeta=api_json('/actions/runs/'+str(run)); assert runmeta['head_sha']==head and runmeta['head_branch']=='main' and runmeta['run_attempt']==attempt and runmeta['event'] in ('schedule','workflow_dispatch')
+          assets=[]
+          def retrieve(kind,artifact_id,expected_name,cms_name,limit):
+              assert re.fullmatch(r'[0-9]+',artifact_id)
+              m=api_json('/actions/artifacts/'+artifact_id); wr=m['workflow_run']
+              assert m['id']==int(artifact_id) and m['name']==expected_name and m['expired'] is False and wr['id']==run and wr['head_sha']==head and wr['head_branch']=='main'
+              size=m['size_in_bytes']; assert 0<size<=limit; digest=m['digest']; assert re.fullmatch(r'sha256:[a-f0-9]{64}',digest)
+              req=urllib.request.Request(api+'/actions/artifacts/'+artifact_id+'/zip',headers=headers)
+              try:
+                  with opener.open(req,timeout=20) as f:
+                      assert f.status==200; data=f.read(size+1)
+              except urllib.error.HTTPError as e:
+                  assert e.code in (301,302,303,307,308); loc=e.headers['Location']; u=urllib.parse.urlsplit(loc); assert u.scheme=='https' and u.hostname and not u.username and not u.password and u.port in (None,443)
+                  # Signed URL was provided by GitHub HTTPS. Never forward Authorization to storage.
+                  with urllib.request.urlopen(urllib.request.Request(loc),timeout=40) as f:
+                      assert f.status==200; data=f.read(size+1)
+              assert len(data)==size and hashlib.sha256(data).hexdigest()==digest[7:]
+              with zipfile.ZipFile(io.BytesIO(data)) as z:
+                  assert z.namelist()==[cms_name] and z.testzip() is None; info=z.getinfo(cms_name)
+                  assert not info.is_dir() and 1024<info.file_size<=limit and (not info.create_system==3 or stat.S_IFMT(info.external_attr>>16) in (0,stat.S_IFREG))
+                  cms=z.read(cms_name); assert cms[:1]==b'\x30' and bytes.fromhex('060b2a864886f70d0109100117') in cms[:80], 'expected AuthEnvelopedData CMS (not ZIP/plaintext)'
+              file=kind+'.zip'; (out/file).write_bytes(data)
+              assets.append({'kind':kind,'asset':file,'artifactId':int(artifact_id),'artifactName':expected_name,'bytes':size,'sha256':digest[7:],'cmsName':cms_name,'cmsSha256':hashlib.sha256(cms).hexdigest()})
+          retrieve('maps',os.environ['CW_MAP_ARTIFACT'],'climawise-wrf-mg-maps-encrypted-'+cycle,'WRF-MG-maps-'+cycle+'.cms',16777216)
+          if os.environ.get('CW_SOUNDING_ARTIFACT',''):
+              retrieve('soundings',os.environ['CW_SOUNDING_ARTIFACT'],'climawise-wrf-mgsp-soundings-encrypted-'+cycle,'WRF-soundings-MGSP-'+cycle+'.cms',4194304)
+          m={'schema':'cw-wrf-mg-encrypted-delivery-v1','repo':repo,'cycle':cycle,'headSha':head,'runId':run,'runAttempt':attempt,'assets':assets}
+          (out/'encrypted-delivery.json').write_text(json.dumps(m,sort_keys=True,separators=(',',':'))+'\n',encoding='utf-8')
+          print('Encrypted-only ZIPs verified against same-run GitHub artifact digests',len(assets))
+          PY_RELEASE
+      - name: Disponibilizar somente arquivos cifrados para a ponte de atualização
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$CW_CYCLE" =~ ^[0-9]{8}00$ && "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+          cd "$RUNNER_TEMP/cw-encrypted-release"
+          tag="wrf-mg-encrypted-$CW_CYCLE"
+          files=(encrypted-delivery.json maps.zip)
+          [[ ! -f soundings.zip ]] || files+=(soundings.zip)
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo '::warning::Tag already exists; not overwriting. Inspect receipt.'; exit 1
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --latest=false --title "WRF MG encrypted $CW_CYCLE" --notes 'Encrypted transport only; no readable maps, profiles or private keys.' "${files[@]}"
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
+          echo "Encrypted-only delivery published: $tag"
